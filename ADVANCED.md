@@ -24,6 +24,33 @@ python alien.py reassign-noise --clusters papers/clusters.json \
 
 Clustering uses BGE embeddings, UMAP, HDBSCAN, and Gemini for canonical cluster text. Reassignment uses the saved embeddings and original centroids, assigning the most confident noise atoms first. Keep the embeddings paired with the clustering run. The second command writes `papers/reassigned/clusters_0.80.json`.
 
+## Experimental e-means clustering
+
+For a fixed-size vocabulary, try [e-means (Bessa et al., 2026)](https://arxiv.org/abs/2611.09501), an EMA-based mini-batch alternative to Lloyd k-means. This is an opt-in experiment; the published UMAP/HDBSCAN reproduction path is unchanged.
+
+Install the optional CPU backend:
+
+```bash
+pip install 'faiss-cpu>=1.16.1'
+```
+
+Use the same input atoms and a new BGE embedding cache for both methods. Centroid runs verify the ordered atom identities and the embedding bytes with a sidecar metadata file. Legacy caches lacking metadata are rejected rather than overwritten; use a fresh path if necessary. Pick a cluster count explicitly (273 below matches the size of the main released vocabulary, not its membership):
+
+```bash
+python alien.py cluster --method emeans --n-clusters 273 --emeans-epochs 5 \
+  --random-state 42 --papers-dir papers --embeddings-path papers/shared.npy \
+  --skip-naming --output papers/clusters_emeans.json
+python alien.py cluster --method kmeans --n-clusters 273 \
+  --random-state 42 --papers-dir papers --embeddings-path papers/shared.npy \
+  --skip-naming --output papers/clusters_kmeans.json
+```
+
+Both methods operate on the same L2-normalized embeddings and produce hard assignments; e-means additionally assigns against its final centroids. Unlike HDBSCAN, neither method rejects noise. Compare clustering wall time (recorded as `summary.clustering_seconds` on fresh runs, excluding embedding and naming), centroid spread, paper concentration, cross-paper coverage, and downstream temporal recovery. Use fresh output files for timing; cached runs do not fit again. Verify actual nonempty cluster counts, since duplicate embeddings can leave some requested clusters empty. The e-means paper reports faster convergence on its benchmarks; no speed or quality improvement on this corpus is claimed here.
+
+Keep each result in its own directory and use the original embeddings in the same atom order. The clustering output records the method, cluster count and seed (and e-means epoch count) to prevent cross-method cache reuse. Do not mix new atom IDs with released token mappings or checkpoints. Rebuild the coherence/availability datasets and retrain both models for a new vocabulary. Omit `--skip-naming` if canonical names are needed, which incurs LLM calls.
+
+For a temporal experiment, specify `--max-venue-year 2024`, a separate cutoff-specific embedding cache, and a cluster count chosen without 2025 data. As centroid methods assign every training atom, the usual 80% noise-reassignment step has no similarity threshold; the existing projection tool requires an explicitly supplied `--threshold` calibrated on pre-cutoff data. Run `reassign-noise` first to populate `base_cluster` fields for projection. The resulting experiment is not a reproduction of the released HDBSCAN temporal result.
+
 ## Rebuild training data
 
 For availability, supply the SQLite paper/author metadata described in [DATA.md](DATA.md); the PDF TSV alone does not supply author identities. These commands create new output directories:
@@ -81,3 +108,27 @@ python alien.py temporal --clusters data/temporal_rebuilt/clusters_2024.json \
 ```
 
 These are the settings of the released temporal models. UMAP and HDBSCAN results depend on the machine and library versions, so a rebuilt vocabulary can differ from the released one in its number and numbering of atoms; compare the results, not atom IDs. `project --threshold` tests stricter projection thresholds.
+
+### Evaluation integrity for new experiments
+
+New coherence dataset splits default to grouping by paper ID. All permutations
+and sampled subsets of an individual paper stay in one partition. The split
+ratio refers to paper counts, not necessarily sequence counts. For exact
+reproduction of the original sample-level split, use `--split-mode sample`;
+its validation papers can overlap training. Distinct papers can still share
+atom sets, so a paper split is not an unseen-combination benchmark.
+
+With an explicit cutoff, coherence dataset generation excludes papers whose
+year is unknown (including missing database records). Temporal evaluation
+rejects unknown or inconsistent years. This does not replace the requirement
+to build clustering and author profiles from pre-cutoff sources.
+
+New temporal score archives bind scores to the exact clustering artifact,
+cutoff, candidate enumeration and author top-k. Both score vectors must
+have the correct shape and finite values. Released unversioned scores may
+be loaded with `--allow-legacy-scores` for reproduction; they remain marked as
+unverified and are not promoted to verified caches on save. New token mappings also carry a semantic vocabulary fingerprint derived from
+cluster metadata and sorted paper/text/cluster assignments. New temporal scoring
+checks both models against the pre-cutoff rows; legacy mappings or checkpoints
+require `--allow-legacy-vocabulary`. This binds the vocabulary, not the whole
+training procedure; build both training datasets from the frozen sources.

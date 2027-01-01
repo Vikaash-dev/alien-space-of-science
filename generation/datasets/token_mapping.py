@@ -7,6 +7,8 @@ import json
 from pathlib import Path
 from datetime import datetime
 
+from generation.vocabulary_identity import vocabulary_fingerprint
+
 BOS_TOKEN_ID = 50256  # <|endoftext|>
 EOS_TOKEN_ID = 50256  # Same as BOS
 
@@ -82,6 +84,7 @@ def create_cluster_to_token_mapping(
         "n_clusters": n_clusters,
         "vocab_path": str(vocab_path),
         "created_at": datetime.now().isoformat(),
+        "vocabulary_sha256": vocabulary_fingerprint(clusters_data),
     }
 
 
@@ -103,6 +106,8 @@ def save_token_mapping(mapping: dict, output_path: str) -> None:
         "created_at": mapping["created_at"],
     }
 
+    if "vocabulary_sha256" in mapping:
+        serializable["vocabulary_sha256"] = mapping["vocabulary_sha256"]
     with open(path, "w", encoding="utf-8") as f:
         json.dump(serializable, f, indent=2)
 
@@ -126,6 +131,7 @@ def load_token_mapping(mapping_path: str) -> dict:
         "n_clusters": data["n_clusters"],
         "vocab_path": data["vocab_path"],
         "created_at": data["created_at"],
+        **({"vocabulary_sha256": data["vocabulary_sha256"]} if "vocabulary_sha256" in data else {}),
     }
 
 

@@ -35,6 +35,9 @@ def main():
     threshold = args.threshold
     if threshold is None:
         threshold = frozen['summary']['noise_reassignment']['min_similarity']
+    if threshold is None or not np.isfinite(threshold) or not -1 <= threshold <= 1:
+        p.error('--threshold must be a finite cosine similarity in [-1, 1]; '
+                'centroid vocabularies require a pre-cutoff calibrated threshold')
 
     years = paper_years(args.db)
     units = json.loads(args.units.read_text())['atom_assignments']

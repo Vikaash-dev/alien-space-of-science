@@ -37,11 +37,11 @@ def _filter_papers_by_venue_year(
     paper_year_lookup: dict[str, Optional[int]],
     max_venue_year: int,
 ) -> dict[str, list[int]]:
-    """Drop papers with venue_year > max_venue_year. Papers with no year are kept."""
+    """Exclude unknown years and papers newer than max_venue_year."""
     return {
         pid: atoms
         for pid, atoms in paper_super_atoms.items()
-        if paper_year_lookup.get(pid) is None or paper_year_lookup[pid] <= max_venue_year
+        if paper_year_lookup.get(pid) is not None and paper_year_lookup[pid] <= max_venue_year
     }
 
 
@@ -57,21 +57,23 @@ def compute_vocab_partition(
     strictly after the cutoff are dropped from training and listed separately
     so post-cutoff evaluation can scope predictions honestly.
 
-    Papers missing venue_year metadata are treated as pre-cutoff.
+    Papers missing venue_year metadata are excluded from the pre-cutoff vocabulary.
     """
     pre: set[int] = set()
     all_clusters: set[int] = set()
+    post: set[int] = set()
     for paper_id, atoms in paper_super_atoms_unfiltered.items():
         all_clusters.update(atoms)
         year = paper_year_lookup.get(paper_id)
-        if year is None or year <= max_venue_year:
-            pre.update(atoms)
+        if year is not None:
+            (pre if year <= max_venue_year else post).update(atoms)
     return {
         "max_venue_year": max_venue_year,
         "total_vocab_size": len(all_clusters),
         "effective_vocab_size": len(pre),
         "pre_cutoff_clusters": sorted(pre),
-        "post_cutoff_only_clusters": sorted(all_clusters - pre),
+        "post_cutoff_only_clusters": sorted(post - pre),
+        "unknown_year_only_clusters": sorted(all_clusters - pre - post),
     }
 
 
@@ -191,7 +193,7 @@ def generate_coherence_dataset(
         db_path: SQLite DB path. Required when max_venue_year is set.
         max_venue_year: Inclusive temporal cutoff on papers.venue_year. Papers
             newer than the cutoff are dropped before sampling. Papers missing
-            venue_year metadata are kept.
+            venue_year metadata are excluded.
 
     Returns:
         {

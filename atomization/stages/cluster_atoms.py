@@ -2,6 +2,7 @@ import argparse
 import asyncio
 import json
 import sqlite3
+import time
 from pathlib import Path
 from typing import Any, Dict, List
 
@@ -18,6 +19,10 @@ from sklearn.preprocessing import normalize
 from litellm import completion
 from umap import UMAP
 
+from atomization.centroid_clustering import cluster_centroids
+from atomization.cache_identity import (
+    atom_fingerprint, embedding_fingerprint, save_cache_metadata, verified_cache,
+)
 from atomization.prompts import CLUSTER_NAMING_PROMPT
 from atomization.utils.errors import (
     extract_json_from_llm_response,
@@ -57,13 +62,16 @@ def load_all_atoms(
     for paper_dir in papers_path.iterdir():
         if not paper_dir.is_dir():
             continue
-        year = years.get(paper_dir.name)
-        if year is not None and year > max_venue_year:
-            continue
-
         refined_path = paper_dir / "refined_ideas.json"
         if not refined_path.exists():
             continue
+
+        year = years.get(paper_dir.name)
+        if max_venue_year is not None:
+            if year is None:
+                raise ValueError(f"Missing venue year for {paper_dir.name}")
+            if year > max_venue_year:
+                continue
 
         with open(refined_path) as f:
             data = json.load(f)
@@ -191,6 +199,9 @@ def cluster_embeddings(
     weighted: bool = False,
     _precomputed_reduction: np.ndarray | None = None,
     _precomputed_graph: "ig.Graph | None" = None,
+    n_clusters: int | None = None,
+    emeans_epochs: float = 5,
+    random_state: int = 42,
 ) -> np.ndarray:
     """Reduce dimensions and/or cluster embeddings.
 
@@ -199,6 +210,8 @@ def cluster_embeddings(
         pca_hdbscan:    PCA reduction + HDBSCAN (euclidean on reduced space)
         raw_hdbscan:    HDBSCAN directly on raw embeddings (cosine metric)
         leiden:         Leiden community detection on k-NN graph
+        emeans:         FAISS e-means on raw normalized embeddings
+        kmeans:         Lloyd k-means on the same embeddings (comparison)
 
     Advanced parameters (used by clustering eval grid):
         _precomputed_reduction: Pre-reduced embeddings, skips UMAP/PCA step.
@@ -258,6 +271,11 @@ def cluster_embeddings(
             )
         except TypeError:
             labels = np.full(len(embeddings), -1, dtype=np.intp)
+
+    elif method in {"emeans", "kmeans"}:
+        labels = cluster_centroids(
+            embeddings, method, n_clusters, epochs=emeans_epochs, seed=random_state
+        )
 
     elif method == "leiden":
         print(
@@ -458,6 +476,9 @@ async def cluster_and_name(
     db_path: str | None = None,
     max_venue_year: int | None = None,
     skip_naming: bool = False,
+    n_clusters: int | None = None,
+    emeans_epochs: float = 5,
+    random_state: int = 42,
 ) -> Dict[str, Any]:
     """Load atoms, cluster them, name clusters, and compute diagnostics."""
 
@@ -476,14 +497,26 @@ async def cluster_and_name(
         else Path(output_path).with_suffix(".npy")
     )
     embeddings = None
+    centroid_method = method in {"emeans", "kmeans"}
+    atom_id = atom_fingerprint(atoms, EMBEDDING_MODEL) if centroid_method else None
 
     if cache_path.exists():
         print(f"Loading embeddings from {cache_path}...")
         embeddings = np.load(cache_path)
 
-        if len(embeddings) != len(atoms):
+        if centroid_method and (
+            embeddings.ndim != 2 or len(embeddings) != len(atoms)
+            or not verified_cache(cache_path, atom_id, embeddings)
+        ):
+            # Never compare two methods using an unverified row ordering.
+            # Do not overwrite a legacy cache: it may belong to a published run.
+            raise ValueError(
+                f"Unverified embedding cache: {cache_path}. "
+                "Choose a new --embeddings-path for centroid experiments."
+            )
+        if embeddings.ndim != 2 or len(embeddings) != len(atoms):
             print(
-                f"Cache mismatch: {len(embeddings)} vectors but {len(atoms)} atoms. "
+                f"Cache mismatch: shape {embeddings.shape} for {len(atoms)} atoms. "
                 "Recomputing..."
             )
             embeddings = None
@@ -499,13 +532,41 @@ async def cluster_and_name(
 
         if save_embeddings:
             np.save(cache_path, embeddings)
+            if centroid_method:
+                save_cache_metadata(cache_path, atom_id, embeddings)
             print(f"Embeddings cached to {cache_path}")
+
+    current_params = {
+        "min_cluster_size": min_cluster_size,
+        "min_samples": min_samples,
+        "embedding_model": EMBEDDING_MODEL,
+        "method": method,
+    }
+    if method.startswith("umap_"):
+        current_params.update(umap_components=umap_components,
+                              umap_neighbors=umap_neighbors, umap_min_dist=umap_min_dist)
+    if method.startswith("pca_"):
+        current_params["pca_components"] = pca_components
+    if method.endswith("_hdbscan"):
+        current_params.update(cluster_selection_epsilon=cluster_selection_epsilon,
+                              cluster_selection_method=cluster_selection_method)
+    if method == "leiden":
+        current_params.update(resolution=resolution, k_neighbors=k_neighbors)
+    if centroid_method:
+        current_params.update(
+            n_clusters=n_clusters, random_state=random_state,
+            atom_fingerprint=atom_id,
+            embedding_fingerprint=embedding_fingerprint(embeddings),
+        )
+    if method == "emeans":
+        current_params["emeans_epochs"] = emeans_epochs
 
     output_file = Path(output_path)
     skip_clustering = False
     cluster_info = {}
     labels = None
     nameless_clusters = []
+    clustering_seconds = None
 
     if output_file.exists():
         print(f"Loading existing clustering results from {output_path}...")
@@ -524,20 +585,19 @@ async def cluster_and_name(
                 )
             else:
                 cached_params = cached_output.get("summary", {}).get("clustering_params", {})
-                current_params = {
-                    "min_cluster_size": min_cluster_size,
-                    "min_samples": min_samples,
-                    "embedding_model": EMBEDDING_MODEL,
-                }
-
-                if (
-                    cached_params.get("min_cluster_size")
-                    != current_params["min_cluster_size"]
-                    or cached_params.get("min_samples")
-                    != current_params["min_samples"]
-                    or cached_params.get("embedding_model")
-                    != current_params["embedding_model"]
-                ):
+                # Old caches do not record the method. Never reuse them for
+                # centroid clustering (or any other non-default method).
+                legacy_default = method == "umap_hdbscan" and "method" not in cached_params
+                if legacy_default:
+                    matches = all(cached_params.get(k) == current_params[k]
+                                  for k in ("min_cluster_size", "min_samples", "embedding_model"))
+                else:
+                    matches = cached_params == current_params
+                same_atoms = all(
+                    old["text"] == new["text"] and old["paper_id"] == new["paper_id"]
+                    for old, new in zip(cached_output["atom_assignments"], atoms)
+                )
+                if not matches or not same_atoms:
                     print("Clustering parameters changed. Re-clustering...")
                 else:
                     print(f"Loaded {len(cached_labels)} cluster assignments from cache")
@@ -557,6 +617,7 @@ async def cluster_and_name(
 
     if not skip_clustering:
         print(f"Clustering (method={method})...")
+        clustering_start = time.perf_counter()
         labels = cluster_embeddings(
             embeddings,
             method=method,
@@ -570,12 +631,19 @@ async def cluster_and_name(
             cluster_selection_method=cluster_selection_method,
             resolution=resolution,
             k_neighbors=k_neighbors,
+            n_clusters=n_clusters,
+            emeans_epochs=emeans_epochs,
+            random_state=random_state,
         )
 
+        clustering_seconds = time.perf_counter() - clustering_start
+        print(f"Clustering took {clustering_seconds:.3f}s (embedding and naming excluded)")
         unique_labels = set(labels)
-        n_clusters = len(unique_labels) - (1 if -1 in unique_labels else 0)
+        actual_clusters = len(unique_labels) - (1 if -1 in unique_labels else 0)
         n_noise = list(labels).count(-1)
-        print(f"Found {n_clusters} clusters, {n_noise} noise points")
+        print(f"Found {actual_clusters} clusters, {n_noise} noise points")
+        if centroid_method and actual_clusters != n_clusters:
+            print(f"Warning: requested {n_clusters} clusters but found {actual_clusters} nonempty clusters")
 
         cluster_ids_to_name = [
             str(cid) for cid in sorted(unique_labels) if cid != -1
@@ -645,6 +713,10 @@ async def cluster_and_name(
         min_cluster_size=min_cluster_size,
         min_samples=min_samples,
     )
+
+    global_stats["clustering_params"] = current_params
+    if clustering_seconds is not None:
+        global_stats["clustering_seconds"] = clustering_seconds
 
     output = {
         "summary": global_stats,
@@ -721,8 +793,14 @@ def run_clustering():
     parser.add_argument("--max-concurrent-naming", type=int, default=30,
                         help="Maximum concurrent cluster naming LLM calls (default: 50)")
     parser.add_argument("--method", type=str, default="umap_hdbscan",
-                        choices=["umap_hdbscan", "pca_hdbscan", "raw_hdbscan", "leiden"],
+                        choices=["umap_hdbscan", "pca_hdbscan", "raw_hdbscan", "leiden", "emeans", "kmeans"],
                         help="Clustering method (default: umap_hdbscan)")
+    parser.add_argument("--n-clusters", type=int, default=None,
+                        help="Required cluster count for emeans or kmeans")
+    parser.add_argument("--emeans-epochs", type=float, default=5,
+                        help="Training passes for emeans (default: 5)")
+    parser.add_argument("--random-state", type=int, default=42,
+                        help="Random seed for emeans or kmeans (default: 42)")
     parser.add_argument("--pca-components", type=int, default=100,
                         help="PCA target dimensions for pca_hdbscan method (default: 100)")
     parser.add_argument("--resolution", type=float, default=1.0,
@@ -738,8 +816,12 @@ def run_clustering():
 
     args = parser.parse_args()
 
+    if args.method in {"emeans", "kmeans"} and (args.n_clusters is None or args.n_clusters < 1):
+        parser.error("--n-clusters must be positive for emeans or kmeans")
+
     if args.output is None:
-        args.output = f"{args.papers_dir}/clusters.json"
+        filename = f"clusters_{args.method}.json" if args.method in {"emeans", "kmeans"} else "clusters.json"
+        args.output = f"{args.papers_dir}/{filename}"
 
     asyncio.run(cluster_and_name(
         papers_dir=args.papers_dir,
@@ -762,6 +844,9 @@ def run_clustering():
         db_path=args.db,
         max_venue_year=args.max_venue_year,
         skip_naming=args.skip_naming,
+        n_clusters=args.n_clusters,
+        emeans_epochs=args.emeans_epochs,
+        random_state=args.random_state,
     ))
 
 
