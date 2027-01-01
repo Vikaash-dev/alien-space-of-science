@@ -24,6 +24,33 @@ python alien.py reassign-noise --clusters papers/clusters.json \
 
 Clustering uses BGE embeddings, UMAP, HDBSCAN, and Gemini for canonical cluster text. Reassignment uses the saved embeddings and original centroids, assigning the most confident noise atoms first. Keep the embeddings paired with the clustering run. The second command writes `papers/reassigned/clusters_0.80.json`.
 
+## Experimental e-means clustering
+
+For a fixed-size vocabulary, try [e-means (Bessa et al., 2026)](https://arxiv.org/abs/2611.09501), an EMA-based mini-batch alternative to Lloyd k-means. This is an opt-in experiment; the published UMAP/HDBSCAN reproduction path is unchanged.
+
+Install the optional CPU backend:
+
+```bash
+pip install 'faiss-cpu>=1.16.1'
+```
+
+Use the same input atoms and BGE embedding cache for both methods. Pick a cluster count explicitly (273 below matches the size of the main released vocabulary, not its membership):
+
+```bash
+python alien.py cluster --method emeans --n-clusters 273 --emeans-epochs 5 \
+  --random-state 42 --papers-dir papers --embeddings-path papers/shared.npy \
+  --skip-naming --output papers/clusters_emeans.json
+python alien.py cluster --method kmeans --n-clusters 273 \
+  --random-state 42 --papers-dir papers --embeddings-path papers/shared.npy \
+  --skip-naming --output papers/clusters_kmeans.json
+```
+
+Both methods operate on the same L2-normalized embeddings and produce hard assignments; e-means additionally assigns against its final centroids. Unlike HDBSCAN, neither method rejects noise. Compare clustering wall time (excluding embedding and naming), centroid spread, paper concentration, cross-paper coverage, and downstream temporal recovery. The e-means paper reports faster convergence on its benchmarks; no speed or quality improvement on this corpus is claimed here.
+
+Keep each result in its own directory and use the original embeddings in the same atom order. The clustering output records the method, cluster count and seed (and e-means epoch count) to prevent cross-method cache reuse. Do not mix new atom IDs with released token mappings or checkpoints. Rebuild the coherence/availability datasets and retrain both models for a new vocabulary. Omit `--skip-naming` if canonical names are needed, which incurs LLM calls.
+
+For a temporal experiment, specify `--max-venue-year 2024`, a separate cutoff-specific embedding cache, and a cluster count chosen without 2025 data. As centroid methods assign every training atom, the usual 80% noise-reassignment step has no similarity threshold; the existing projection tool requires an explicitly supplied `--threshold` calibrated on pre-cutoff data. Run `reassign-noise` first to populate `base_cluster` fields for projection. The resulting experiment is not a reproduction of the released HDBSCAN temporal result.
+
 ## Rebuild training data
 
 For availability, supply the SQLite paper/author metadata described in [DATA.md](DATA.md); the PDF TSV alone does not supply author identities. These commands create new output directories:
