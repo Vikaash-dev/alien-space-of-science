@@ -2,6 +2,7 @@ import argparse
 import asyncio
 import json
 import sqlite3
+import time
 from pathlib import Path
 from typing import Any, Dict, List
 
@@ -19,6 +20,9 @@ from litellm import completion
 from umap import UMAP
 
 from atomization.centroid_clustering import cluster_centroids
+from atomization.cache_identity import (
+    atom_fingerprint, embedding_fingerprint, save_cache_metadata, verified_cache,
+)
 from atomization.prompts import CLUSTER_NAMING_PROMPT
 from atomization.utils.errors import (
     extract_json_from_llm_response,
@@ -58,13 +62,16 @@ def load_all_atoms(
     for paper_dir in papers_path.iterdir():
         if not paper_dir.is_dir():
             continue
-        year = years.get(paper_dir.name)
-        if year is not None and year > max_venue_year:
-            continue
-
         refined_path = paper_dir / "refined_ideas.json"
         if not refined_path.exists():
             continue
+
+        year = years.get(paper_dir.name)
+        if max_venue_year is not None:
+            if year is None:
+                raise ValueError(f"Missing venue year for {paper_dir.name}")
+            if year > max_venue_year:
+                continue
 
         with open(refined_path) as f:
             data = json.load(f)
@@ -490,14 +497,26 @@ async def cluster_and_name(
         else Path(output_path).with_suffix(".npy")
     )
     embeddings = None
+    centroid_method = method in {"emeans", "kmeans"}
+    atom_id = atom_fingerprint(atoms, EMBEDDING_MODEL) if centroid_method else None
 
     if cache_path.exists():
         print(f"Loading embeddings from {cache_path}...")
         embeddings = np.load(cache_path)
 
-        if len(embeddings) != len(atoms):
+        if centroid_method and (
+            embeddings.ndim != 2 or len(embeddings) != len(atoms)
+            or not verified_cache(cache_path, atom_id, embeddings)
+        ):
+            # Never compare two methods using an unverified row ordering.
+            # Do not overwrite a legacy cache: it may belong to a published run.
+            raise ValueError(
+                f"Unverified embedding cache: {cache_path}. "
+                "Choose a new --embeddings-path for centroid experiments."
+            )
+        if embeddings.ndim != 2 or len(embeddings) != len(atoms):
             print(
-                f"Cache mismatch: {len(embeddings)} vectors but {len(atoms)} atoms. "
+                f"Cache mismatch: shape {embeddings.shape} for {len(atoms)} atoms. "
                 "Recomputing..."
             )
             embeddings = None
@@ -513,6 +532,8 @@ async def cluster_and_name(
 
         if save_embeddings:
             np.save(cache_path, embeddings)
+            if centroid_method:
+                save_cache_metadata(cache_path, atom_id, embeddings)
             print(f"Embeddings cached to {cache_path}")
 
     current_params = {
@@ -531,8 +552,12 @@ async def cluster_and_name(
                               cluster_selection_method=cluster_selection_method)
     if method == "leiden":
         current_params.update(resolution=resolution, k_neighbors=k_neighbors)
-    if method in {"emeans", "kmeans"}:
-        current_params.update(n_clusters=n_clusters, random_state=random_state)
+    if centroid_method:
+        current_params.update(
+            n_clusters=n_clusters, random_state=random_state,
+            atom_fingerprint=atom_id,
+            embedding_fingerprint=embedding_fingerprint(embeddings),
+        )
     if method == "emeans":
         current_params["emeans_epochs"] = emeans_epochs
 
@@ -541,6 +566,7 @@ async def cluster_and_name(
     cluster_info = {}
     labels = None
     nameless_clusters = []
+    clustering_seconds = None
 
     if output_file.exists():
         print(f"Loading existing clustering results from {output_path}...")
@@ -591,6 +617,7 @@ async def cluster_and_name(
 
     if not skip_clustering:
         print(f"Clustering (method={method})...")
+        clustering_start = time.perf_counter()
         labels = cluster_embeddings(
             embeddings,
             method=method,
@@ -609,10 +636,14 @@ async def cluster_and_name(
             random_state=random_state,
         )
 
+        clustering_seconds = time.perf_counter() - clustering_start
+        print(f"Clustering took {clustering_seconds:.3f}s (embedding and naming excluded)")
         unique_labels = set(labels)
-        n_clusters = len(unique_labels) - (1 if -1 in unique_labels else 0)
+        actual_clusters = len(unique_labels) - (1 if -1 in unique_labels else 0)
         n_noise = list(labels).count(-1)
-        print(f"Found {n_clusters} clusters, {n_noise} noise points")
+        print(f"Found {actual_clusters} clusters, {n_noise} noise points")
+        if centroid_method and actual_clusters != n_clusters:
+            print(f"Warning: requested {n_clusters} clusters but found {actual_clusters} nonempty clusters")
 
         cluster_ids_to_name = [
             str(cid) for cid in sorted(unique_labels) if cid != -1
@@ -684,6 +715,8 @@ async def cluster_and_name(
     )
 
     global_stats["clustering_params"] = current_params
+    if clustering_seconds is not None:
+        global_stats["clustering_seconds"] = clustering_seconds
 
     output = {
         "summary": global_stats,

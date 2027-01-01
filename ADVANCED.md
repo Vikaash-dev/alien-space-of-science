@@ -34,7 +34,7 @@ Install the optional CPU backend:
 pip install 'faiss-cpu>=1.16.1'
 ```
 
-Use the same input atoms and BGE embedding cache for both methods. Pick a cluster count explicitly (273 below matches the size of the main released vocabulary, not its membership):
+Use the same input atoms and a new BGE embedding cache for both methods. Centroid runs verify the ordered atom identities and the embedding bytes with a sidecar metadata file. Legacy caches lacking metadata are rejected rather than overwritten; use a fresh path if necessary. Pick a cluster count explicitly (273 below matches the size of the main released vocabulary, not its membership):
 
 ```bash
 python alien.py cluster --method emeans --n-clusters 273 --emeans-epochs 5 \
@@ -45,7 +45,7 @@ python alien.py cluster --method kmeans --n-clusters 273 \
   --skip-naming --output papers/clusters_kmeans.json
 ```
 
-Both methods operate on the same L2-normalized embeddings and produce hard assignments; e-means additionally assigns against its final centroids. Unlike HDBSCAN, neither method rejects noise. Compare clustering wall time (excluding embedding and naming), centroid spread, paper concentration, cross-paper coverage, and downstream temporal recovery. The e-means paper reports faster convergence on its benchmarks; no speed or quality improvement on this corpus is claimed here.
+Both methods operate on the same L2-normalized embeddings and produce hard assignments; e-means additionally assigns against its final centroids. Unlike HDBSCAN, neither method rejects noise. Compare clustering wall time (recorded as `summary.clustering_seconds` on fresh runs, excluding embedding and naming), centroid spread, paper concentration, cross-paper coverage, and downstream temporal recovery. Use fresh output files for timing; cached runs do not fit again. Verify actual nonempty cluster counts, since duplicate embeddings can leave some requested clusters empty. The e-means paper reports faster convergence on its benchmarks; no speed or quality improvement on this corpus is claimed here.
 
 Keep each result in its own directory and use the original embeddings in the same atom order. The clustering output records the method, cluster count and seed (and e-means epoch count) to prevent cross-method cache reuse. Do not mix new atom IDs with released token mappings or checkpoints. Rebuild the coherence/availability datasets and retrain both models for a new vocabulary. Omit `--skip-naming` if canonical names are needed, which incurs LLM calls.
 
