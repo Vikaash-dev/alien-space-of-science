@@ -20,6 +20,7 @@ import numpy as np
 from scipy.stats import hypergeom
 
 from generation.temporal_identity import candidate_identity, load_scores, save_scores, validate_scores
+from generation.vocabulary_identity import vocabulary_fingerprint, check_vocabulary
 
 
 def paper_atom_sets(clusters, cutoff):
@@ -52,7 +53,7 @@ def find_targets(earlier, later, k):
             for s in sorted(papers, key=sorted)]
 
 
-def score_candidates(args, candidates):
+def score_candidates(args, candidates, vocabulary_id):
     import torch
     from generation.sample import score_sets_coherence
     from generation.scoring import load_author_embeddings, load_availability_model, load_model, score_sets_alien
@@ -65,6 +66,8 @@ def score_candidates(args, candidates):
     for mapping in (coherence_mapping, availability_mapping):
         if {int(c) for c in mapping.raw['cluster_to_token_id']} != atom_ids:
             raise ValueError('The models were not trained on this atom vocabulary')
+        if not check_vocabulary(mapping.raw, vocabulary_id, allow_legacy=args.allow_legacy_vocabulary):
+            print('Warning: legacy checkpoint vocabulary identity is unverified', file=sys.stderr)
     authors, _ = load_author_embeddings(str(args.availability_model))
     coherence = score_sets_coherence(candidates, coherence_model, coherence_mapping,
                                      device=device, batch_size=args.batch_size)
@@ -85,6 +88,7 @@ def main():
     p.add_argument('--coherence-model', type=Path, default=Path('models/temporal_coherence_model'))
     p.add_argument('--availability-model', type=Path, default=Path('models/temporal_availability_model'))
     p.add_argument('--scores', type=Path, help='Reuse saved candidate scores instead of the models')
+    p.add_argument('--allow-legacy-vocabulary', action='store_true', help='Explicitly allow checkpoints without vocabulary identity')
     p.add_argument('--allow-legacy-scores', action='store_true', help='Explicitly trust unversioned released scores')
     p.add_argument('--max-venue-year', type=int, default=2024)
     p.add_argument('--k', type=int, default=3, help='Atoms per set')
@@ -121,7 +125,8 @@ def main():
         if not verified:
             print("Warning: legacy candidate score identity is unverified", file=sys.stderr)
     else:
-        coherence, unavailability = score_candidates(args, candidates)
+        coherence, unavailability = score_candidates(args, candidates,
+                                                     vocabulary_fingerprint(clusters, args.max_venue_year))
         validate_scores(coherence, unavailability, count)
         verified = True
     args.output_dir.mkdir(parents=True, exist_ok=True)
