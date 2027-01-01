@@ -104,6 +104,12 @@ def build(args):
     if (out / 'metadata.json').exists():
         raise FileExistsError(f'Completed dataset already exists: {out}')
     mapping = json.loads(Path(args.token_mapping).read_text())
+    from generation.vocabulary_identity import vocabulary_fingerprint, check_vocabulary
+    clusters_data = json.loads(Path(args.clusters).read_text())
+    check_vocabulary(mapping, vocabulary_fingerprint(clusters_data), allow_legacy=args.allow_legacy_vocabulary)
+    if {int(c) for c in mapping["cluster_to_token_id"]} != {int(c) for c in clusters_data["clusters"]}:
+        raise ValueError("Token mapping cluster IDs do not match the source vocabulary")
+    del clusters_data
     assert sorted(mapping['cluster_to_token_id'].values()) == list(range(mapping['n_clusters']))
     profiles, papers = profiles_from_sources(args.clusters, args.db, mapping)
     counts = dict(mapped_papers=papers, authors_with_atoms=len(profiles),
@@ -193,6 +199,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--clusters', default='papers/clusters_80.json')
     p.add_argument('--db', default='data/llm-papers.db')
+    p.add_argument('--allow-legacy-vocabulary', action='store_true', help='Allow an unversioned mapping for reproduction')
     p.add_argument('--token-mapping', default='data/coherence_dataset/token_mapping.json')
     p.add_argument('--output-dir', '--output', dest='output', default='data/availability_dataset_rebuilt')
     p.add_argument('--seed', type=int, default=42)
