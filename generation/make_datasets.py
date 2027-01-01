@@ -30,13 +30,35 @@ def split_samples(
     samples: list[dict],
     split_ratio: float,
     seed: int,
+    *,
+    mode: str = "paper",
 ) -> tuple[list[dict], list[dict]]:
-    """Split samples into train and validation subsets."""
+    """Split by paper, keeping every augmentation of a paper together.
+
+    Sample mode is retained solely for reproducing the released split.
+    """
+    if not 0 < split_ratio < 1:
+        raise ValueError("split_ratio must be between 0 and 1")
     rng = random.Random(seed)
-    shuffled = samples.copy()
-    rng.shuffle(shuffled)
-    split_idx = int(len(shuffled) * split_ratio)
-    return shuffled[:split_idx], shuffled[split_idx:]
+    if mode == "sample":
+        shuffled = samples.copy()
+        rng.shuffle(shuffled)
+        split_idx = int(len(shuffled) * split_ratio)
+        return shuffled[:split_idx], shuffled[split_idx:]
+    if mode != "paper":
+        raise ValueError(f"Unknown split mode: {mode}")
+    paper_ids = sorted({sample["paper_id"] for sample in samples})
+    if len(paper_ids) < 2:
+        raise ValueError("Paper-level splitting requires at least two papers")
+    rng.shuffle(paper_ids)
+    split_idx = max(1, min(len(paper_ids) - 1, int(len(paper_ids) * split_ratio)))
+    train_ids = set(paper_ids[:split_idx])
+    train, val = [], []
+    for sample in samples:
+        (train if sample["paper_id"] in train_ids else val).append(sample)
+    rng.shuffle(train)
+    rng.shuffle(val)
+    return train, val
 
 
 def save_jsonl(samples: list[dict], path: Path) -> None:
@@ -127,13 +149,15 @@ def _add_args(parser: argparse.ArgumentParser) -> None:
         "--split",
         type=float,
         default=None,
-        help="Train split ratio, e.g. 0.9. If unset, writes one coherence.jsonl.",
+        help="Train paper fraction, e.g. 0.9. If unset, writes one coherence.jsonl.",
     )
+    parser.add_argument("--split-mode", choices=["paper", "sample"], default="paper",
+                        help="Use sample only to reproduce the original overlapping split")
     parser.add_argument(
         "--max-venue-year",
         type=int,
         default=None,
-        help="Drop papers with papers.venue_year greater than this cutoff",
+        help="Exclude papers with unknown years or venue_year greater than this cutoff",
     )
 
 
@@ -202,7 +226,7 @@ def main() -> None:
 
     meta = dataset["metadata"]
     if args.split:
-        train_samples, val_samples = split_samples(dataset["samples"], args.split, args.seed)
+        train_samples, val_samples = split_samples(dataset["samples"], args.split, args.seed, mode=args.split_mode)
         train_path = output_dir / "coherence_train.jsonl"
         val_path = output_dir / "coherence_val.jsonl"
         save_jsonl(train_samples, train_path)
@@ -219,7 +243,14 @@ def main() -> None:
         "min_atoms": args.min_atoms,
         "max_venue_year": args.max_venue_year,
         "coherence": meta,
+        "split_mode": args.split_mode if args.split is not None else None,
+        "split_ratio": args.split,
     }
+    if args.split is not None:
+        train_ids = {sample["paper_id"] for sample in train_samples}
+        val_ids = {sample["paper_id"] for sample in val_samples}
+        metadata["split_papers"] = dict(train=len(train_ids), validation=len(val_ids),
+                                        overlap=len(train_ids & val_ids))
     metadata_path = output_dir / "metadata.json"
     metadata_path.write_text(json.dumps(metadata, indent=2), encoding="utf-8")
 
