@@ -14,6 +14,8 @@ import json
 import random
 from pathlib import Path
 
+from generation.vocabulary_identity import vocabulary_fingerprint, check_vocabulary
+
 from generation.datasets.coherence import (
     generate_coherence_dataset,
     generate_coherence_dataset_length_balanced,
@@ -97,6 +99,8 @@ def _add_args(parser: argparse.ArgumentParser) -> None:
         default="datasets/coherence",
         help="Output directory",
     )
+    parser.add_argument("--allow-legacy-vocabulary", action="store_true",
+                        help="Allow an unversioned existing mapping for reproduction")
     parser.add_argument(
         "--token-mapping",
         type=str,
@@ -189,8 +193,11 @@ def main() -> None:
     if args.token_mapping:
         print(f"Loading token mapping from {args.token_mapping}...")
         token_mapping = load_token_mapping(args.token_mapping)
-        if not mapping_path.exists():
-            save_token_mapping(token_mapping, str(mapping_path))
+        check_vocabulary(token_mapping, vocabulary_fingerprint(clusters_data),
+                         allow_legacy=args.allow_legacy_vocabulary)
+        if {int(cid) for cid in token_mapping["cluster_to_token_id"]} != {int(cid) for cid in clusters_data["clusters"]}:
+            raise ValueError("Token mapping cluster IDs do not match the source vocabulary")
+        save_token_mapping(token_mapping, str(mapping_path))
     else:
         print("Creating token mapping...")
         token_mapping = create_cluster_to_token_mapping(clusters_data, args.vocab)
