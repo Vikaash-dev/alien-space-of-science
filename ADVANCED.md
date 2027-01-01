@@ -127,6 +127,8 @@ New temporal score archives bind scores to the exact clustering artifact,
 cutoff, candidate enumeration and author top-k. Both score vectors must
 have the correct shape and finite values. Released unversioned scores may
 be loaded with `--allow-legacy-scores` for reproduction; they remain marked as
-unverified and are not promoted to verified caches on save. This identity
-check does not certify the training provenance of checkpoints with matching
-numeric cluster IDs; use the models trained with the exact frozen vocabulary.
+unverified and are not promoted to verified caches on save. New token mappings also carry a semantic vocabulary fingerprint derived from
+cluster metadata and sorted paper/text/cluster assignments. New temporal scoring
+checks both models against the pre-cutoff rows; legacy mappings or checkpoints
+require `--allow-legacy-vocabulary`. This binds the vocabulary, not the whole
+training procedure; build both training datasets from the frozen sources.
