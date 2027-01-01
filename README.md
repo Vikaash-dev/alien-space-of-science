@@ -121,7 +121,7 @@ The paper's temporal test uses a separate, fully frozen setup: a 191-atom vocabu
 hf download "$MODEL_REPO" --include "temporal_*/*" --local-dir models
 hf download "$DATA_REPO" temporal.tar.gz --repo-type dataset --local-dir downloads
 tar -xzf downloads/temporal.tar.gz
-python alien.py temporal --device cuda
+python alien.py temporal --device cuda --allow-legacy-vocabulary
 ```
 
 This scores all 1,143,135 triplets, ranks them for β = 0, 0.1, …, 1, and counts exact matches with the 2,424 three-atom sets of 2025 papers in the top 1,000 and 10,000. Hits are reported for all targets, recurring and exact-new targets, strictly novel targets (atoms never combined before 2025), and the least available third of all and of exact-new targets. Scoring takes under 10 minutes on one A100 and reproduces the paper's scores. CPU scoring is much slower, and its availability scores differ slightly from CUDA, which can move a few hits. To reproduce the tables exactly on a CPU in seconds, reuse the paper's scores:
