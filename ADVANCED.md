@@ -108,3 +108,25 @@ python alien.py temporal --clusters data/temporal_rebuilt/clusters_2024.json \
 ```
 
 These are the settings of the released temporal models. UMAP and HDBSCAN results depend on the machine and library versions, so a rebuilt vocabulary can differ from the released one in its number and numbering of atoms; compare the results, not atom IDs. `project --threshold` tests stricter projection thresholds.
+
+### Evaluation integrity for new experiments
+
+New coherence dataset splits default to grouping by paper ID. All permutations
+and sampled subsets of an individual paper stay in one partition. The split
+ratio refers to paper counts, not necessarily sequence counts. For exact
+reproduction of the original sample-level split, use `--split-mode sample`;
+its validation papers can overlap training. Distinct papers can still share
+atom sets, so a paper split is not an unseen-combination benchmark.
+
+With an explicit cutoff, coherence dataset generation excludes papers whose
+year is unknown (including missing database records). Temporal evaluation
+rejects unknown or inconsistent years. This does not replace the requirement
+to build clustering and author profiles from pre-cutoff sources.
+
+New temporal score archives bind scores to the exact clustering artifact,
+cutoff, candidate enumeration and author top-k. Both score vectors must
+have the correct shape and finite values. Released unversioned scores may
+be loaded with `--allow-legacy-scores` for reproduction; they remain marked as
+unverified and are not promoted to verified caches on save. This identity
+check does not certify the training provenance of checkpoints with matching
+numeric cluster IDs; use the models trained with the exact frozen vocabulary.
