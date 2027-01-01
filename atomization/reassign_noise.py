@@ -84,7 +84,10 @@ def build_clusters_json(
         min_samples=orig_params.get("min_samples", 0),
     )
 
-    # Build atom assignments; base_cluster keeps the original HDBSCAN label.
+    # Preserve method-specific provenance in the reassigned vocabulary.
+    summary["clustering_params"].update(orig_params)
+
+    # Build atom assignments; base_cluster keeps the original clustering label.
     atom_assignments = [
         {**{k: a[k] for k in ("text", "paper_id", "venue_year") if k in a},
          "cluster": int(labels[i]), "base_cluster": int(a["cluster"])}
